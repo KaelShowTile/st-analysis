@@ -18,7 +18,7 @@ function IgnoreRecords() {
             const res = await db.select("SELECT * FROM inventory WHERE x_inactive = 1 OR x_inactive = '1' ORDER BY product_id DESC");
             setRecords(res);
 
-            const prods = await db.select("SELECT product_id, product_name FROM products ORDER BY product_name");
+            const prods = await db.select("SELECT product_id, product_name FROM products WHERE collection_id IS NOT NULL AND TRIM(CAST(collection_id AS TEXT)) != '' ORDER BY product_name");
             setProductsList(prods);
 
             const attrs = await db.select('SELECT type, value FROM attributes');

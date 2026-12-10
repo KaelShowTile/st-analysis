@@ -225,6 +225,9 @@ export const getDb = async () => {
                 try { await dbProxy.execute('ALTER TABLE collections ADD COLUMN collection_description TEXT'); } catch(e) {}
                 try { await dbProxy.execute('ALTER TABLE products ADD COLUMN st_finish TEXT'); } catch(e) {}
                 try { await dbProxy.execute('ALTER TABLE products ADD COLUMN st_size TEXT'); } catch(e) {}
+                try { await dbProxy.execute('ALTER TABLE products ADD COLUMN slip_rate TEXT'); } catch(e) {}
+                try { await dbProxy.execute('ALTER TABLE products ADD COLUMN cht_suffix TEXT'); } catch(e) {}
+                try { await dbProxy.execute('ALTER TABLE products ADD COLUMN gto_suffix TEXT'); } catch(e) {}
                 
                 console.log('SQLite Database initialized successfully.');
                 return dbProxy;
@@ -326,7 +329,10 @@ const initializeTables = async (db) => {
             cht_shopify_name TEXT,
             cht_shopify_inventory_item_id TEXT,
             st_finish TEXT,
-            st_size TEXT
+            st_size TEXT,
+            slip_rate TEXT,
+            cht_suffix TEXT,
+            gto_suffix TEXT
         )
     `);
 
@@ -338,6 +344,9 @@ const initializeTables = async (db) => {
     try { await db.execute("ALTER TABLE products ADD COLUMN cht_shopify_inventory_item_id TEXT"); } catch (e) { }
     try { await db.execute("ALTER TABLE products ADD COLUMN st_finish TEXT"); } catch (e) { }
     try { await db.execute("ALTER TABLE products ADD COLUMN st_size TEXT"); } catch (e) { }
+    try { await db.execute("ALTER TABLE products ADD COLUMN slip_rate TEXT"); } catch (e) { }
+    try { await db.execute("ALTER TABLE products ADD COLUMN cht_suffix TEXT"); } catch (e) { }
+    try { await db.execute("ALTER TABLE products ADD COLUMN gto_suffix TEXT"); } catch (e) { }
 
     await db.execute(`
         CREATE TABLE IF NOT EXISTS attributes (

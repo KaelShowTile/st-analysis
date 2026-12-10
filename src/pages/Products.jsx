@@ -1,5 +1,6 @@
-import React, { useState, useEffect } from 'react';
-import { Search, Plus, Edit2, X, ChevronDown, ChevronRight, Wand2, Trash2, Loader2, RefreshCw, UploadCloud, Sparkles, ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import Papa from 'papaparse';
+import { Search, Plus, Edit2, X, ChevronDown, ChevronRight, Wand2, Trash2, Loader2, RefreshCw, UploadCloud, Upload, Sparkles, ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react';
 import { confirm } from '@tauri-apps/plugin-dialog';
 import { getDb } from '../db/Database';
 import { fetchProductFeeds, buildStPriceUpdateItem, updateStPricesOnline } from '../utils/productFeeds';
@@ -48,6 +49,8 @@ export default function Products() {
     const [isRefreshingFeeds, setIsRefreshingFeeds] = useState(false);
     const [isUpdatingStPrices, setIsUpdatingStPrices] = useState(false);
     const [isAutoFillingInventory, setIsAutoFillingInventory] = useState(false);
+    const [isImportingProducts, setIsImportingProducts] = useState(false);
+    const importProductsFileInputRef = useRef(null);
 
     const toggleCollection = (id) => {
         setExpandedCollections(prev => ({ ...prev, [id]: !prev[id] }));
@@ -170,9 +173,12 @@ export default function Products() {
         setIsUpdatingStPrices(true);
         try {
             const db = await getDb();
-            const allProducts = await db.select("SELECT * FROM products ORDER BY product_name");
+            const allProducts = await db.select(
+                "SELECT * FROM products WHERE collection_id IS NOT NULL AND TRIM(CAST(collection_id AS TEXT)) != '' ORDER BY product_name"
+            );
 
             const eligibleProducts = allProducts.filter(p => {
+                if (p.collection_id === null || p.collection_id === undefined || String(p.collection_id).trim() === '') return false;
                 if (!p.st_id) return false;
                 const hasPrice = p.showtile_price !== null && p.showtile_price !== undefined && p.showtile_price !== '';
                 const hasMatchKeys = (p.finish && p.size) || p.showtile_product_code;
@@ -180,7 +186,7 @@ export default function Products() {
             });
 
             if (eligibleProducts.length === 0) {
-                alert("No eligible products found (requires ST binding, showtile_price, and finish/size or showtile_product_code).");
+                alert("No eligible products found (requires collection_id, ST binding, showtile_price, and finish/size or showtile_product_code).");
                 return;
             }
 
@@ -213,13 +219,13 @@ export default function Products() {
         try {
             const db = await getDb();
             const [allProducts, allCollections, allInventory] = await Promise.all([
-                db.select("SELECT * FROM products ORDER BY product_name"),
+                db.select("SELECT * FROM products WHERE collection_id IS NOT NULL AND TRIM(CAST(collection_id AS TEXT)) != '' ORDER BY product_name"),
                 db.select("SELECT collection_id, collection_name FROM collections"),
                 db.select("SELECT * FROM inventory ORDER BY product_id DESC")
             ]);
 
             if (!allProducts || allProducts.length === 0) {
-                alert("No products found.");
+                alert("No products with a collection found.");
                 return;
             }
 
@@ -329,6 +335,167 @@ export default function Products() {
         }
     };
 
+    const handleImportProductsCsv = (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+
+        const resetInput = () => {
+            if (importProductsFileInputRef.current) importProductsFileInputRef.current.value = '';
+        };
+
+        Papa.parse(file, {
+            header: true,
+            skipEmptyLines: true,
+            transformHeader: h => h.trim(),
+            complete: async (results) => {
+                setIsImportingProducts(true);
+                try {
+                    const csvHeaders = (results.meta?.fields || []).filter(h => h !== '');
+                    if (csvHeaders.length === 0) {
+                        alert("Invalid CSV file: no header columns found.");
+                        return;
+                    }
+
+                    if (!csvHeaders.includes('product_id')) {
+                        alert("Import failed: CSV must contain the 'product_id' column.");
+                        return;
+                    }
+
+                    const db = await getDb();
+                    const tableInfo = await db.select("PRAGMA table_info(products)");
+                    const dbColMap = new Map(
+                        (tableInfo || []).map(col => [col.name, String(col.type || '').toUpperCase()])
+                    );
+
+                    const invalidHeaders = csvHeaders.filter(h => !dbColMap.has(h));
+                    if (invalidHeaders.length > 0) {
+                        alert(
+                            `Import rejected: the following CSV column(s) do not match any column in the products table:\n` +
+                            `${invalidHeaders.join(', ')}\n\n` +
+                            `Allowed columns:\n${Array.from(dbColMap.keys()).join(', ')}`
+                        );
+                        return;
+                    }
+
+                    const updatableHeaders = csvHeaders.filter(h => h !== 'product_id');
+                    if (updatableHeaders.length === 0) {
+                        alert("Import failed: CSV only contains 'product_id' and no columns to update.");
+                        return;
+                    }
+
+                    if (!results.data || results.data.length === 0) {
+                        alert("No data rows found in the CSV file.");
+                        return;
+                    }
+
+                    const existingRows = await db.select("SELECT product_id FROM products");
+                    const existingIdMap = new Map(
+                        (existingRows || []).map(r => [String(r.product_id), r.product_id])
+                    );
+
+                    const updatePlan = [];
+                    let skippedNotFoundCount = 0;
+                    let skippedEmptyCount = 0;
+
+                    for (const row of results.data) {
+                        const rawPid = row['product_id'];
+                        const pidStr = rawPid !== undefined && rawPid !== null ? String(rawPid).trim() : '';
+                        if (!pidStr || !existingIdMap.has(pidStr)) {
+                            skippedNotFoundCount++;
+                            continue;
+                        }
+
+                        const colsToSet = [];
+                        const valsToSet = [];
+                        for (const col of updatableHeaders) {
+                            const rawVal = row[col];
+                            if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') {
+                                continue;
+                            }
+                            const trimmed = String(rawVal).trim();
+                            const colType = dbColMap.get(col) || '';
+                            let finalVal = trimmed;
+                            if (colType.includes('INT')) {
+                                const parsed = Number(trimmed.replace(/,/g, ''));
+                                if (!isNaN(parsed) && Number.isInteger(parsed)) {
+                                    finalVal = parsed;
+                                }
+                            } else if (colType.includes('REAL') || colType.includes('FLOA') || colType.includes('DOUB') || colType.includes('NUM')) {
+                                const parsed = Number(trimmed.replace(/,/g, ''));
+                                if (!isNaN(parsed)) {
+                                    finalVal = parsed;
+                                }
+                            }
+                            colsToSet.push(col);
+                            valsToSet.push(finalVal);
+                        }
+
+                        if (colsToSet.length === 0) {
+                            skippedEmptyCount++;
+                            continue;
+                        }
+
+                        updatePlan.push({
+                            productId: existingIdMap.get(pidStr),
+                            colsToSet,
+                            valsToSet
+                        });
+                    }
+
+                    if (updatePlan.length === 0) {
+                        alert(
+                            `No products to update.\n` +
+                            `Skipped (no non-empty values): ${skippedEmptyCount}\n` +
+                            `Skipped (product_id missing or not found): ${skippedNotFoundCount}`
+                        );
+                        return;
+                    }
+
+                    const confirmed = await confirm(
+                        `Ready to import Products CSV:\n` +
+                        `• Matched columns (${updatableHeaders.length}): ${updatableHeaders.join(', ')}\n` +
+                        `• Products to update: ${updatePlan.length}\n` +
+                        `• Skipped (no non-empty values): ${skippedEmptyCount}\n` +
+                        `• Skipped (product_id missing or not found): ${skippedNotFoundCount}\n\n` +
+                        `Empty values in the CSV will NOT overwrite existing database values. Proceed?`
+                    );
+                    if (!confirmed) return;
+
+                    let updatedCount = 0;
+                    for (const item of updatePlan) {
+                        const setClause = item.colsToSet.map((c, idx) => `"${c}" = $${idx + 1}`).join(', ');
+                        const sql = `UPDATE products SET ${setClause} WHERE product_id = $${item.colsToSet.length + 1}`;
+                        await db.execute(sql, [...item.valsToSet, item.productId]);
+                        updatedCount++;
+                    }
+
+                    if (updatedCount > 0 && db.sync) {
+                        await db.sync();
+                    }
+                    await loadData(false);
+
+                    alert(
+                        `Products CSV import complete!\n` +
+                        `Updated: ${updatedCount} product(s)\n` +
+                        `Skipped (no values to update): ${skippedEmptyCount}\n` +
+                        `Skipped (product_id not found): ${skippedNotFoundCount}`
+                    );
+                } catch (err) {
+                    console.error("Failed to import products CSV:", err);
+                    alert("Failed to import products CSV: " + (err?.message || err));
+                } finally {
+                    setIsImportingProducts(false);
+                    resetInput();
+                }
+            },
+            error: (err) => {
+                console.error("CSV parse error:", err);
+                alert("Failed to parse CSV file.");
+                resetInput();
+            }
+        });
+    };
+
     const handleSaveCollection = async () => {
         try {
             const db = await getDb();
@@ -398,8 +565,10 @@ export default function Products() {
                 }
             }
 
-            // Fresh fetch of existing products to prevent duplicates and check for valid parent IDs
-            const currentProds = await db.select("SELECT product_id, collection_id, color, finish, size FROM products");
+            // Fresh fetch of existing valid products (with collection_id) to prevent duplicates and check for valid parent IDs
+            const currentProds = await db.select(
+                "SELECT product_id, collection_id, color, finish, size FROM products WHERE collection_id IS NOT NULL AND TRIM(CAST(collection_id AS TEXT)) != ''"
+            );
             const existingProductIds = new Set(currentProds.map(p => Number(p.product_id)));
             const createdProducts = [];
 
@@ -420,9 +589,11 @@ export default function Products() {
                 );
 
                 let targetProductId;
+                let wasJustCreated = false;
                 if (exists) {
                     targetProductId = exists.product_id;
                 } else {
+                    wasJustCreated = true;
                     // Pick the best inventory record for product metadata:
                     // Prefer non-backorder records with showtile_name, fallback to any with showtile_name, or backorder records
                     const nonBoWithShow = group.items.find(i => (i.backorder !== 1 && i.backorder !== '1') && i.showtile_name);
@@ -506,18 +677,44 @@ export default function Products() {
                 }
 
                 if (targetProductId) {
-                    // Link unlinked or orphaned inventory records in this group
-                    const unlinkedIds = group.items
-                        .filter(r => !r.product_parent_id || r.product_parent_id === 0 || r.product_parent_id === '0' || !existingProductIds.has(Number(r.product_parent_id)))
+                    // Link unlinked, orphaned, or mismatched inventory records in this group
+                    const idsToLink = group.items
+                        .filter(r =>
+                            !r.product_parent_id ||
+                            r.product_parent_id === 0 ||
+                            r.product_parent_id === '0' ||
+                            !existingProductIds.has(Number(r.product_parent_id)) ||
+                            Number(r.product_parent_id) !== Number(targetProductId)
+                        )
                         .map(r => r.product_id);
 
-                    if (unlinkedIds.length > 0) {
-                        const idsPlaceholder = unlinkedIds.map((_, i) => `$${i + 2}`).join(',');
-                        await db.execute(
-                            `UPDATE inventory SET product_parent_id = $1 WHERE product_id IN (${idsPlaceholder})`,
-                            [targetProductId, ...unlinkedIds]
-                        );
-                        linkedCount += unlinkedIds.length;
+                    if (idsToLink.length > 0) {
+                        const chunkSize = 200;
+                        for (let i = 0; i < idsToLink.length; i += chunkSize) {
+                            const chunk = idsToLink.slice(i, i + chunkSize);
+                            if (wasJustCreated) {
+                                // Resolve product_id via subquery so Turso cloud replay uses cloud's real AUTOINCREMENT id
+                                const idsPlaceholder = chunk.map((_, idx) => `$${idx + 5}`).join(',');
+                                await db.execute(
+                                    `UPDATE inventory SET product_parent_id = (
+                                        SELECT product_id FROM products
+                                        WHERE collection_id = $1
+                                          AND lower(trim(COALESCE(color, ''))) = lower(trim($2))
+                                          AND lower(trim(COALESCE(finish, ''))) = lower(trim($3))
+                                          AND lower(trim(COALESCE(size, ''))) = lower(trim($4))
+                                        ORDER BY product_id DESC LIMIT 1
+                                    ) WHERE product_id IN (${idsPlaceholder})`,
+                                    [collection.collection_id, color, finish, size, ...chunk]
+                                );
+                            } else {
+                                const idsPlaceholder = chunk.map((_, idx) => `$${idx + 2}`).join(',');
+                                await db.execute(
+                                    `UPDATE inventory SET product_parent_id = $1 WHERE product_id IN (${idsPlaceholder})`,
+                                    [targetProductId, ...chunk]
+                                );
+                            }
+                        }
+                        linkedCount += idsToLink.length;
                     }
                 }
 
@@ -624,13 +821,30 @@ export default function Products() {
                         <Search size={18} style={{ color: '#94a3b8', marginRight: '8px', flexShrink: 0 }} />
                         <input
                             type="text"
-                            placeholder="Search collection, description, product, ST code, ST name, colour, finish, size..."
+                            placeholder="Search collection, description, product, ST code, ST name, CHT name, colour, finish, size..."
                             value={search}
                             onChange={(e) => setSearch(e.target.value)}
                             style={{ border: 'none', outline: 'none', background: 'transparent', width: '100%', fontSize: '0.9rem' }}
                         />
                     </div>
                     <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                        <input
+                            type="file"
+                            accept=".csv"
+                            ref={importProductsFileInputRef}
+                            onChange={handleImportProductsCsv}
+                            style={{ display: 'none' }}
+                        />
+                        <button
+                            className="btn-secondary"
+                            style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 16px', borderRadius: '6px' }}
+                            onClick={() => importProductsFileInputRef.current?.click()}
+                            disabled={isImportingProducts}
+                            title="Import product fields by product_id from CSV (non-empty values only)"
+                        >
+                            {isImportingProducts ? <Loader2 size={16} className="animate-spin" /> : <Upload size={16} />}
+                            {isImportingProducts ? 'Importing...' : 'Import Products'}
+                        </button>
                         <button
                             className="btn-secondary"
                             style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 16px', borderRadius: '6px' }}
@@ -699,6 +913,9 @@ export default function Products() {
                                     if (isCollectionMatch) return true;
                                     return String(p.product_name || '').toLowerCase().includes(term) ||
                                         String(p.showtile_product_code || '').toLowerCase().includes(term) ||
+                                        String(p.st_name || '').toLowerCase().includes(term) ||
+                                        String(p.cht_shopify_name || '').toLowerCase().includes(term) ||
+                                        String(p.cht_name || '').toLowerCase().includes(term) ||
                                         String(p.showtile_name || '').toLowerCase().includes(term) ||
                                         String(p.color || '').toLowerCase().includes(term) ||
                                         String(p.finish || '').toLowerCase().includes(term) ||
@@ -765,7 +982,8 @@ export default function Products() {
                                                                 <th style={{ padding: '12px 8px', color: '#64748b', fontWeight: 600, fontSize: '0.85rem', width: '80px' }}>Actions</th>
                                                                 {renderProductSortHeader('ST Code', 'showtile_product_code', '120px')}
                                                                 {renderProductSortHeader('Product Name', 'product_name')}
-                                                                {renderProductSortHeader('ST Name', 'showtile_name', '20%')}
+                                                                {renderProductSortHeader('ST Name', 'st_name', '15%')}
+                                                                {renderProductSortHeader('CHT Name', 'cht_shopify_name', '15%')}
                                                                 {renderProductSortHeader('Colour', 'color', '120px')}
                                                                 {renderProductSortHeader('Finish', 'finish', '120px')}
                                                                 {renderProductSortHeader('Size', 'size', '120px')}
@@ -809,7 +1027,8 @@ export default function Products() {
                                                                         </td>
                                                                         <td style={{ padding: '12px 8px', fontSize: '0.9rem', color: '#475569' }}>{product.showtile_product_code}</td>
                                                                         <td style={{ padding: '12px 8px', fontSize: '0.9rem', color: '#1e293b' }}>{product.product_name}</td>
-                                                                        <td style={{ padding: '12px 8px', fontSize: '0.9rem', color: '#475569' }}>{product.showtile_name || '-'}</td>
+                                                                        <td style={{ padding: '12px 8px', fontSize: '0.9rem', color: '#475569' }}>{product.st_name || '-'}</td>
+                                                                        <td style={{ padding: '12px 8px', fontSize: '0.9rem', color: '#475569' }}>{product.cht_shopify_name || '-'}</td>
                                                                         <td style={{ padding: '12px 8px', fontSize: '0.9rem', color: '#475569' }}>{product.color}</td>
                                                                         <td style={{ padding: '12px 8px', fontSize: '0.9rem', color: '#475569' }}>{product.finish}</td>
                                                                         <td style={{ padding: '12px 8px', fontSize: '0.9rem', color: '#475569' }}>{product.size}</td>

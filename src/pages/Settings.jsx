@@ -1,15 +1,16 @@
 import { useState, useEffect } from 'react';
 import { getDb, getDbPath, getSetting, setSetting, closeDb } from '../db/Database';
-import { save, open } from '@tauri-apps/plugin-dialog';
+import { save, open, confirm } from '@tauri-apps/plugin-dialog';
 import { writeTextFile } from '@tauri-apps/plugin-fs';
 import './Settings.css';
-import { Trash2, Plus, Download, Upload, DatabaseBackup, RotateCcw, FolderOpen, Edit3, X, UserCog, Save, RefreshCw, Copy, Check } from 'lucide-react';
+import { Trash2, Plus, Download, Upload, DatabaseBackup, RotateCcw, FolderOpen, Edit3, X, UserCog, Save, RefreshCw, Copy, Check, Link2, AlertTriangle } from 'lucide-react';
 import { appDataDir, join, dirname } from '@tauri-apps/api/path';
 import { readDir, copyFile, exists, mkdir } from '@tauri-apps/plugin-fs';
 import { load } from '@tauri-apps/plugin-store';
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { getSyncConfig, saveSyncConfig, getQueueStats, triggerFullSync, testWorkerConnection, forceResetDatabase } from '../utils/syncService';
-import { fetchProductFeeds } from '../utils/productFeeds';
+import { fetchProductFeeds, testShopifyConnection } from '../utils/productFeeds';
+import { normalizeSize } from '../utils/featureExtractor';
 
 export default function Settings({ currentUser, isActive }) {
     const [attributes, setAttributes] = useState([]);
@@ -44,7 +45,9 @@ export default function Settings({ currentUser, isActive }) {
     const [chtKey, setChtKey] = useState('');
     const [chtFeed, setChtFeed] = useState('');
     const [chtShopifyDomain, setChtShopifyDomain] = useState('');
-    const [chtShopifyAccessToken, setChtShopifyAccessToken] = useState('');
+    const [chtShopifyClientId, setChtShopifyClientId] = useState('');
+    const [chtShopifyClientSecret, setChtShopifyClientSecret] = useState('');
+    const [chtShopifyTokenExpiry, setChtShopifyTokenExpiry] = useState(0);
     const [isTestingShopify, setIsTestingShopify] = useState(false);
     const [stEndpoint, setStEndpoint] = useState('');
     const [stKey, setStKey] = useState('');
@@ -55,6 +58,9 @@ export default function Settings({ currentUser, isActive }) {
     const [gtoFeed, setGtoFeed] = useState('');
 
     const isAdmin = currentUser?.permissions?.admin === true;
+    const canResetData = isAdmin || currentUser?.permissions?.settings?.write === true;
+    const [isResettingParentIds, setIsResettingParentIds] = useState(false);
+    const [isRelinkingInventory, setIsRelinkingInventory] = useState(false);
     const [users, setUsers] = useState([]);
     const [showUserModal, setShowUserModal] = useState(false);
     const [editingUserId, setEditingUserId] = useState(null);
@@ -105,7 +111,10 @@ export default function Settings({ currentUser, isActive }) {
             setChtKey(await store.get('cht_key') || '');
             setChtFeed(await store.get('cht_feed') || '');
             setChtShopifyDomain(await store.get('cht_shopify_domain') || '');
-            setChtShopifyAccessToken(await store.get('cht_shopify_access_token') || '');
+            setChtShopifyClientId(await store.get('cht_shopify_client_id') || '');
+            setChtShopifyClientSecret(await store.get('cht_shopify_client_secret') || '');
+            const cachedExp = await getSetting('cht_shopify_cached_token_expires_at', '');
+            setChtShopifyTokenExpiry(Number(cachedExp || 0));
 
             setStEndpoint(await store.get('st_endpoint') || '');
             setStKey(await store.get('st_key') || '');
@@ -191,6 +200,132 @@ export default function Settings({ currentUser, isActive }) {
         } catch (e) {
             console.error("Failed to save database backend:", e);
             alert("Failed to save configuration.");
+        }
+    };
+
+    const handleResetAllInventoryParentIds = async () => {
+        if (!canResetData) return;
+        const ok1 = await confirm(
+            "WARNING: This will clear product_parent_id (set to NULL) for ALL records in the inventory table.\n\n" +
+            "Use this only when you want to wipe incorrect inventory-to-product bindings and re-link them cleanly.\n\n" +
+            "Are you sure you want to continue?"
+        );
+        if (!ok1) return;
+
+        setIsResettingParentIds(true);
+        try {
+            const db = await getDb();
+            const countRes = await db.select("SELECT COUNT(*) as cnt FROM inventory WHERE product_parent_id IS NOT NULL");
+            const affectedBefore = countRes?.[0]?.cnt || 0;
+
+            await db.execute("UPDATE inventory SET product_parent_id = NULL WHERE product_parent_id IS NOT NULL");
+            if (db.sync) {
+                await db.sync();
+            }
+            window.dispatchEvent(new CustomEvent('database-synced', { detail: { timestamp: Date.now() } }));
+            alert(`Reset complete! Cleared product_parent_id on ${affectedBefore} inventory record(s).`);
+        } catch (e) {
+            console.error("Failed to reset inventory product_parent_id:", e);
+            alert("Failed to reset inventory product_parent_id: " + (e?.message || e));
+        } finally {
+            setIsResettingParentIds(false);
+        }
+    };
+
+    const handleRelinkAllInventoryToProducts = async () => {
+        if (!canResetData) return;
+        const ok = await confirm(
+            "Re-link all active inventory records to valid products (with collection_id) using (Collection Name, Colour, Finish, normalized Size)?\n\n" +
+            "Any inventory record whose product_parent_id is empty or mismatched will be updated to the matching product."
+        );
+        if (!ok) return;
+
+        setIsRelinkingInventory(true);
+        try {
+            const db = await getDb();
+            const [cols, prods, invRows] = await Promise.all([
+                db.select("SELECT collection_id, collection_name FROM collections"),
+                db.select("SELECT product_id, collection_id, color, finish, size FROM products WHERE collection_id IS NOT NULL AND TRIM(CAST(collection_id AS TEXT)) != '' ORDER BY product_id DESC"),
+                db.select("SELECT product_id, extracted_name, extracted_colour, extracted_finish, extracted_size, product_parent_id FROM inventory WHERE x_inactive IS NULL OR x_inactive != 1")
+            ]);
+
+            const colNameMap = new Map(
+                (cols || []).map(c => [String(c.collection_id), (c.collection_name || '').trim().toLowerCase()])
+            );
+
+            const productLookup = new Map();
+            for (const p of (prods || [])) {
+                const colName = colNameMap.get(String(p.collection_id));
+                if (!colName) continue;
+                const key = [
+                    colName,
+                    (p.color || '').trim().toLowerCase(),
+                    (p.finish || '').trim().toLowerCase(),
+                    normalizeSize((p.size || '').trim()).toLowerCase()
+                ].join('\u0000');
+                if (!productLookup.has(key)) {
+                    productLookup.set(key, p.product_id);
+                }
+            }
+
+            const updatesByTarget = new Map();
+            let alreadyCorrect = 0;
+            let unmatchedCount = 0;
+
+            for (const inv of (invRows || [])) {
+                const key = [
+                    (inv.extracted_name || '').trim().toLowerCase(),
+                    (inv.extracted_colour || '').trim().toLowerCase(),
+                    (inv.extracted_finish || '').trim().toLowerCase(),
+                    normalizeSize((inv.extracted_size || '').trim()).toLowerCase()
+                ].join('\u0000');
+
+                const targetProductId = productLookup.get(key);
+                if (!targetProductId) {
+                    unmatchedCount++;
+                    continue;
+                }
+
+                if (inv.product_parent_id != null && String(inv.product_parent_id) === String(targetProductId)) {
+                    alreadyCorrect++;
+                    continue;
+                }
+
+                if (!updatesByTarget.has(targetProductId)) {
+                    updatesByTarget.set(targetProductId, []);
+                }
+                updatesByTarget.get(targetProductId).push(inv.product_id);
+            }
+
+            let updatedCount = 0;
+            const chunkSize = 200;
+            for (const [targetProductId, invIds] of updatesByTarget.entries()) {
+                for (let i = 0; i < invIds.length; i += chunkSize) {
+                    const chunk = invIds.slice(i, i + chunkSize);
+                    const placeholders = chunk.map((_, idx) => `$${idx + 2}`).join(', ');
+                    await db.execute(
+                        `UPDATE inventory SET product_parent_id = $1 WHERE product_id IN (${placeholders})`,
+                        [targetProductId, ...chunk]
+                    );
+                    updatedCount += chunk.length;
+                }
+            }
+
+            if (updatedCount > 0 && db.sync) {
+                await db.sync();
+            }
+            window.dispatchEvent(new CustomEvent('database-synced', { detail: { timestamp: Date.now() } }));
+            alert(
+                `Inventory re-linking complete!\n` +
+                `Updated / Linked: ${updatedCount} record(s)\n` +
+                `Already Correct: ${alreadyCorrect} record(s)\n` +
+                `Unmatched: ${unmatchedCount} record(s)`
+            );
+        } catch (e) {
+            console.error("Failed to re-link inventory to products:", e);
+            alert("Failed to re-link inventory to products: " + (e?.message || e));
+        } finally {
+            setIsRelinkingInventory(false);
         }
     };
 
@@ -332,7 +467,8 @@ export default function Settings({ currentUser, isActive }) {
             await store.set('cht_key', chtKey);
             await store.set('cht_feed', chtFeed);
             await store.set('cht_shopify_domain', (chtShopifyDomain || '').trim());
-            await store.set('cht_shopify_access_token', (chtShopifyAccessToken || '').trim());
+            await store.set('cht_shopify_client_id', (chtShopifyClientId || '').trim());
+            await store.set('cht_shopify_client_secret', (chtShopifyClientSecret || '').trim());
 
             await store.set('st_endpoint', stEndpoint);
             await store.set('st_key', stKey);
@@ -343,7 +479,12 @@ export default function Settings({ currentUser, isActive }) {
             await store.set('gto_feed', gtoFeed);
 
             await store.save();
-            fetchProductFeeds().catch(err => console.warn("Background feed refresh after saving settings failed:", err));
+            fetchProductFeeds()
+                .then(async () => {
+                    const exp = await getSetting('cht_shopify_cached_token_expires_at', '');
+                    setChtShopifyTokenExpiry(Number(exp || 0));
+                })
+                .catch(err => console.warn("Background feed refresh after saving settings failed:", err));
             alert("Website API settings saved successfully.");
         } catch (e) {
             console.error("Failed to save Website settings:", e);
@@ -352,29 +493,22 @@ export default function Settings({ currentUser, isActive }) {
     };
 
     const handleTestShopify = async () => {
-        const domain = (chtShopifyDomain || '').replace(/^https?:\/\//i, '').replace(/\/+$/, '').trim();
-        const token = (chtShopifyAccessToken || '').trim();
-        if (!domain || !token) {
-            alert("Please enter both Shopify Domain and Access Token before testing.");
+        const domain = (chtShopifyDomain || '').trim();
+        const clientId = (chtShopifyClientId || '').trim();
+        const clientSecret = (chtShopifyClientSecret || '').trim();
+        if (!domain || !clientId || !clientSecret) {
+            alert("Please enter Shopify Store Domain, Client ID, and Client Secret (shpss_...) before testing.");
             return;
         }
         setIsTestingShopify(true);
         try {
-            const res = await tauriFetch(`https://${domain}/admin/api/2024-01/shop.json`, {
-                headers: {
-                    'X-Shopify-Access-Token': token,
-                    'Content-Type': 'application/json'
-                }
-            });
-            if (res.ok) {
-                const data = await res.json();
-                alert(`Connected to Shopify successfully! Store: ${data.shop?.name || domain}`);
-            } else {
-                alert(`Failed to connect to Shopify. Status: ${res.status} (${res.statusText || 'Check token and domain'})`);
-            }
+            const info = await testShopifyConnection(domain, clientId, clientSecret);
+            setChtShopifyTokenExpiry(info.expiresAt || 0);
+            const expiryText = info.expiresAt ? `\n24h access token cached in database until: ${new Date(info.expiresAt).toLocaleString()}` : '';
+            alert(`Connected to Shopify (API 2026-10) successfully!\nStore: ${info.shopName}${expiryText}`);
         } catch (err) {
             console.error("Shopify test connection error:", err);
-            alert("Network error connecting to Shopify: " + err.message);
+            alert("Failed to connect to Shopify: " + (err?.message || err));
         } finally {
             setIsTestingShopify(false);
         }
@@ -937,6 +1071,66 @@ export default function Settings({ currentUser, isActive }) {
                 </div>
             </div>
 
+            {canResetData && (
+                <div className="settings-card" style={{ marginTop: '24px', borderColor: '#fecaca' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '16px' }}>
+                        <div>
+                            <h3 style={{ margin: '0 0 4px 0', display: 'flex', alignItems: 'center', gap: '8px', color: '#991b1b' }}>
+                                <AlertTriangle size={18} color="#dc2626" />
+                                Reset Data
+                            </h3>
+                            <p className="subtitle" style={{ margin: 0 }}>
+                                Maintenance tools for clearing or rebuilding broken database relationships. Use with caution.
+                            </p>
+                        </div>
+                    </div>
+
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center' }}>
+                        <button
+                            type="button"
+                            onClick={handleResetAllInventoryParentIds}
+                            disabled={isResettingParentIds || isRelinkingInventory}
+                            style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '8px',
+                                padding: '9px 16px',
+                                borderRadius: '6px',
+                                border: '1px solid #dc2626',
+                                backgroundColor: '#fef2f2',
+                                color: '#b91c1c',
+                                fontWeight: 600,
+                                fontSize: '0.88rem',
+                                cursor: (isResettingParentIds || isRelinkingInventory) ? 'not-allowed' : 'pointer',
+                                opacity: (isResettingParentIds || isRelinkingInventory) ? 0.6 : 1
+                            }}
+                        >
+                            <Trash2 size={16} />
+                            {isResettingParentIds ? 'Resetting...' : 'Reset All Inventory Product Parent ID'}
+                        </button>
+
+                        <button
+                            type="button"
+                            onClick={handleRelinkAllInventoryToProducts}
+                            disabled={isResettingParentIds || isRelinkingInventory}
+                            className="btn-secondary"
+                            style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '8px',
+                                padding: '9px 16px',
+                                borderRadius: '6px',
+                                fontWeight: 600,
+                                fontSize: '0.88rem'
+                            }}
+                        >
+                            <Link2 size={16} />
+                            {isRelinkingInventory ? 'Re-linking...' : 'Re-link All Inventory to Products'}
+                        </button>
+                    </div>
+                </div>
+            )}
+
             <div className="settings-card" style={{ marginTop: '24px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '16px' }}>
                     <div>
@@ -966,7 +1160,7 @@ export default function Settings({ currentUser, isActive }) {
                     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '12px', background: 'var(--surface-color)', padding: '16px', borderRadius: '6px', border: '1px solid var(--border-color)' }}>
                         <h4 style={{ margin: '0 0 8px 0', borderBottom: '1px solid #e2e8f0', paddingBottom: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                             <span>CHT Website (Shopify)</span>
-                            <span style={{ fontSize: '0.75rem', color: '#10b981', fontWeight: 'normal' }}>Shopify</span>
+                            <span style={{ fontSize: '0.75rem', color: '#10b981', fontWeight: 'normal' }}>API 2026-10</span>
                         </h4>
                         <div>
                             <label className="form-label" style={{ fontWeight: 'bold' }}>Shopify Store Domain</label>
@@ -979,14 +1173,29 @@ export default function Settings({ currentUser, isActive }) {
                             />
                         </div>
                         <div>
-                            <label className="form-label" style={{ fontWeight: 'bold' }}>Admin API Access Token</label>
+                            <label className="form-label" style={{ fontWeight: 'bold' }}>Client ID</label>
+                            <input
+                                type="text"
+                                className="form-input"
+                                value={chtShopifyClientId}
+                                onChange={e => setChtShopifyClientId(e.target.value)}
+                                placeholder="Shopify Dev Dashboard Client ID"
+                            />
+                        </div>
+                        <div>
+                            <label className="form-label" style={{ fontWeight: 'bold' }}>Client Secret</label>
                             <input
                                 type="password"
                                 className="form-input"
-                                value={chtShopifyAccessToken}
-                                onChange={e => setChtShopifyAccessToken(e.target.value)}
-                                placeholder="shpat_..."
+                                value={chtShopifyClientSecret}
+                                onChange={e => setChtShopifyClientSecret(e.target.value)}
+                                placeholder="shpss_..."
                             />
+                        </div>
+                        <div style={{ fontSize: '0.75rem', color: chtShopifyTokenExpiry > Date.now() ? '#15803d' : '#64748b' }}>
+                            {chtShopifyTokenExpiry > Date.now()
+                                ? `24h Token cached until ${new Date(chtShopifyTokenExpiry).toLocaleString()}`
+                                : '24h access token will be fetched automatically when needed.'}
                         </div>
                         <div>
                             <button
@@ -996,7 +1205,7 @@ export default function Settings({ currentUser, isActive }) {
                                 disabled={isTestingShopify}
                                 style={{ width: '100%', padding: '6px 12px', fontSize: '0.8rem' }}
                             >
-                                {isTestingShopify ? 'Testing Connection...' : 'Test Shopify Connection'}
+                                {isTestingShopify ? 'Testing Connection...' : 'Test Shopify Connection & Refresh Token'}
                             </button>
                         </div>
                         <details style={{ marginTop: '4px', fontSize: '0.8rem', color: '#64748b' }}>

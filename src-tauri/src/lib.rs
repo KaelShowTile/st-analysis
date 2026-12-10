@@ -636,6 +636,50 @@ async fn force_reset_and_sync(
     Ok(())
 }
 
+#[tauri::command]
+async fn delete_local_sync_dbs(
+    state: tauri::State<'_, DbState>,
+    app_dir: String,
+    delete_replica: bool,
+    delete_mirror_and_queue: bool,
+) -> Result<(), String> {
+    let _lock = state.sync_mutex.lock().await;
+
+    // Release all active SQLite/libSQL handles first so Windows allows file deletion
+    {
+        *state.mirror_conn.lock().await = None;
+        *state.mirror_db.lock().await = None;
+        *state.queue_conn.lock().await = None;
+        *state.queue_db.lock().await = None;
+        *state.replica_db.lock().await = None;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    let base = std::path::Path::new(&app_dir);
+    let remove_sqlite_set = |file_name: &str, include_info: bool| {
+        let main_path = base.join(file_name);
+        let main_str = main_path.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&main_path);
+        let _ = std::fs::remove_file(format!("{}-wal", main_str));
+        let _ = std::fs::remove_file(format!("{}-shm", main_str));
+        if include_info {
+            let _ = std::fs::remove_file(format!("{}-info", main_str));
+        }
+    };
+
+    if delete_replica {
+        remove_sqlite_set("turso_replica.db", true);
+        let _ = std::fs::remove_file(base.join("connected_turso_url.txt"));
+    }
+
+    if delete_mirror_and_queue {
+        remove_sqlite_set("mirror.db", false);
+        remove_sqlite_set("queue.db", false);
+    }
+
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let db_state = DbState {
@@ -673,7 +717,8 @@ pub fn run() {
             mark_queue_failed,
             get_queue_stats,
             sync_replica_and_mirror,
-            force_reset_and_sync
+            force_reset_and_sync,
+            delete_local_sync_dbs
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

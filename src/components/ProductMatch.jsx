@@ -23,7 +23,7 @@ function ProductMatch() {
             const res = await db.select("SELECT * FROM inventory WHERE (product_parent_id IS NULL OR product_parent_id = 0 OR product_parent_id = '') AND (x_inactive IS NULL OR x_inactive = 0 OR x_inactive = '') ORDER BY product_id DESC");
             setRecords(res);
 
-            const prods = await db.select("SELECT product_id, product_name FROM products ORDER BY product_name");
+            const prods = await db.select("SELECT product_id, product_name FROM products WHERE collection_id IS NOT NULL AND TRIM(CAST(collection_id AS TEXT)) != '' ORDER BY product_name");
             setProductsList(prods);
 
             const attrs = await db.select('SELECT type, value FROM attributes');

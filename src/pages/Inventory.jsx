@@ -87,6 +87,7 @@ export default function Inventory({ currentUser }) {
     const [attributes, setAttributes] = useState({ colours: [], finishes: [] });
     const [sortConfig, setSortConfig] = useState({ key: null, direction: 'asc' });
     const [editModal, setEditModal] = useState({ show: false, item: null, field: '', val: '', options: [] });
+    const [analyzingRowId, setAnalyzingRowId] = useState(null);
     const fileInputRef = useRef(null);
     const matchingFileInputRef = useRef(null);
     const recoverFileInputRef = useRef(null);
@@ -118,6 +119,75 @@ export default function Inventory({ currentUser }) {
     }, []);
 
 
+    const analyzeSingleInventoryRow = async (db, row, colours, finishes) => {
+        const salesDesc = String(row.sales_description || '');
+        const features = extractFeatures(salesDesc, colours, finishes);
+
+        const normLower = (v) => (v === null || v === undefined ? '' : String(v).trim().toLowerCase());
+        const featuresChanged =
+            normLower(row.extracted_name) !== normLower(features.extractedName) ||
+            normLower(row.extracted_colour) !== normLower(features.extractedColour) ||
+            normLower(row.extracted_finish) !== normLower(features.extractedFinish) ||
+            normalizeSize(String(row.extracted_size || '').trim()).toLowerCase() !== normalizeSize(String(features.extractedSize || '').trim()).toLowerCase();
+
+        const targetClause = row.product_id != null ? 'WHERE product_id = $7' : 'WHERE sku = $7';
+        const targetId = row.product_id != null ? row.product_id : row.sku;
+
+        if (featuresChanged) {
+            await db.execute(`
+                UPDATE inventory SET 
+                    extracted_name = $1, extracted_colour = $2, extracted_finish = $3, 
+                    extracted_size = $4, backorder = $5, backorder_amount = $6,
+                    product_parent_id = NULL
+                ${targetClause}
+            `, [features.extractedName, features.extractedColour, features.extractedFinish, features.extractedSize, features.backorder, features.backorder_amount, targetId]);
+        } else {
+            await db.execute(`
+                UPDATE inventory SET 
+                    extracted_name = $1, extracted_colour = $2, extracted_finish = $3, 
+                    extracted_size = $4, backorder = $5, backorder_amount = $6 
+                ${targetClause}
+            `, [features.extractedName, features.extractedColour, features.extractedFinish, features.extractedSize, features.backorder, features.backorder_amount, targetId]);
+        }
+
+        if (features.backorder === 1) {
+            try {
+                const todayStr = getLocalTodayStrSync();
+                await db.execute(`
+                    INSERT INTO order_batch (product_id, sku, description, amount, created_date)
+                    VALUES ($1, $2, $3, $4, $5)
+                    ON CONFLICT(sku) DO UPDATE SET
+                        product_id = COALESCE(excluded.product_id, order_batch.product_id),
+                        description = excluded.description,
+                        amount = excluded.amount,
+                        created_date = excluded.created_date
+                `, [featuresChanged ? null : (row.product_parent_id || null), row.sku, salesDesc, features.backorder_amount, todayStr]);
+            } catch (obErr) {
+                console.warn("Failed to sync order_batch in auto analysis:", obErr);
+            }
+        }
+        return features;
+    };
+
+    const handleAnalyzeRow = async (item) => {
+        if (!canWrite || analyzingRowId === item.product_id) return;
+        setAnalyzingRowId(item.product_id);
+        try {
+            const db = await getDb();
+            const attrs = await db.select('SELECT * FROM attributes');
+            const colours = attrs.filter(a => a.type === 'colour').map(a => a.value.trim());
+            const finishes = attrs.filter(a => a.type === 'finish').map(a => a.value.trim());
+
+            await analyzeSingleInventoryRow(db, item, colours, finishes);
+            await loadData(false);
+        } catch (err) {
+            console.error("Failed to analyze inventory row:", err);
+            alert("Analysis failed.");
+        } finally {
+            setAnalyzingRowId(null);
+        }
+    };
+
     const handleAutoAnalysis = async () => {
         if (!canWrite) return;
         setLoading(true);
@@ -128,35 +198,10 @@ export default function Inventory({ currentUser }) {
             const finishes = attributes.filter(a => a.type === 'finish').map(a => a.value.trim());
 
             // Retrieve all rows where extracted_name is empty or null
-            const rows = await db.select("SELECT product_id, sku, sales_description, product_parent_id FROM inventory WHERE extracted_name IS NULL OR extracted_name = ''");
+            const rows = await db.select("SELECT product_id, sku, sales_description, product_parent_id, extracted_name, extracted_colour, extracted_finish, extracted_size FROM inventory WHERE extracted_name IS NULL OR extracted_name = ''");
 
             for (const row of rows) {
-                const salesDesc = String(row.sales_description || '');
-                const features = extractFeatures(salesDesc, colours, finishes);
-
-                await db.execute(`
-                    UPDATE inventory SET 
-                        extracted_name = $1, extracted_colour = $2, extracted_finish = $3, 
-                        extracted_size = $4, backorder = $5, backorder_amount = $6 
-                    WHERE sku = $7
-                `, [features.extractedName, features.extractedColour, features.extractedFinish, features.extractedSize, features.backorder, features.backorder_amount, row.sku]);
-
-                if (features.backorder === 1) {
-                    try {
-                        const todayStr = getLocalTodayStrSync();
-                        await db.execute(`
-                            INSERT INTO order_batch (product_id, sku, description, amount, created_date)
-                            VALUES ($1, $2, $3, $4, $5)
-                            ON CONFLICT(sku) DO UPDATE SET
-                                product_id = COALESCE(excluded.product_id, order_batch.product_id),
-                                description = excluded.description,
-                                amount = excluded.amount,
-                                created_date = excluded.created_date
-                        `, [row.product_parent_id || null, row.sku, salesDesc, features.backorder_amount, todayStr]);
-                    } catch (obErr) {
-                        console.warn("Failed to sync order_batch in auto analysis:", obErr);
-                    }
-                }
+                await analyzeSingleInventoryRow(db, row, colours, finishes);
             }
             loadData();
             alert(`Auto Analysis complete. Processed ${rows.length} records.`);
@@ -604,9 +649,23 @@ export default function Inventory({ currentUser }) {
                         return undefined;
                     };
 
+                    const existingInvRows = await db.select(
+                        "SELECT product_id, sku, extracted_name, extracted_colour, extracted_finish, extracted_size FROM inventory"
+                    );
+                    const invById = new Map();
+                    const invBySku = new Map();
+                    for (const r of (existingInvRows || [])) {
+                        if (r.product_id != null) invById.set(String(r.product_id), r);
+                        if (r.sku) invBySku.set(String(r.sku).trim(), r);
+                    }
+                    const normText = (v) => (v === null || v === undefined ? '' : String(v).trim());
+                    const normLower = (v) => normText(v).toLowerCase();
+
                     for (const row of results.data) {
-                        const id = getVal(row, ['ID', 'product_id', 'id']);
-                        const sku = getVal(row, ['SKU', 'sku']);
+                        const rawId = getVal(row, ['ID', 'product_id', 'id']);
+                        const cleanId = rawId !== undefined && rawId !== null ? String(rawId).trim() : '';
+                        const rawSku = getVal(row, ['SKU', 'sku']);
+                        const cleanSku = rawSku !== undefined && rawSku !== null ? String(rawSku).trim() : '';
                         const eName = getVal(row, ['Extracted Name', 'extracted_name', 'name']);
                         const eColour = getVal(row, ['Colour', 'Color', 'extracted_colour', 'extracted_color', 'colour', 'color']);
                         const eFinish = getVal(row, ['Finish', 'extracted_finish', 'finish']);
@@ -621,27 +680,71 @@ export default function Inventory({ currentUser }) {
                         const finishVal = eFinish !== undefined ? String(eFinish).trim() : null;
                         const sizeVal = normSize !== undefined ? normSize : null;
 
-                        if (id) {
-                            await db.execute(
-                                `UPDATE inventory SET 
-                                    extracted_name = $1, 
-                                    extracted_colour = $2, 
-                                    extracted_finish = $3, 
-                                    extracted_size = $4 
-                                 WHERE product_id = $5`,
-                                [nameVal, colourVal, finishVal, sizeVal, id]
-                            );
+                        const existingRow = cleanId ? invById.get(cleanId) : (cleanSku ? invBySku.get(cleanSku) : undefined);
+
+                        const exactUnchanged = existingRow &&
+                            normText(existingRow.extracted_name) === normText(nameVal) &&
+                            normText(existingRow.extracted_colour) === normText(colourVal) &&
+                            normText(existingRow.extracted_finish) === normText(finishVal) &&
+                            normText(existingRow.extracted_size) === normText(sizeVal);
+
+                        if (exactUnchanged) {
+                            continue;
+                        }
+
+                        const featuresMeaningfullyChanged = !existingRow ||
+                            normLower(existingRow.extracted_name) !== normLower(nameVal) ||
+                            normLower(existingRow.extracted_colour) !== normLower(colourVal) ||
+                            normLower(existingRow.extracted_finish) !== normLower(finishVal) ||
+                            normalizeSize(normText(existingRow.extracted_size)).toLowerCase() !== normalizeSize(normText(sizeVal)).toLowerCase();
+
+                        if (cleanId) {
+                            if (featuresMeaningfullyChanged) {
+                                await db.execute(
+                                    `UPDATE inventory SET 
+                                        extracted_name = $1, 
+                                        extracted_colour = $2, 
+                                        extracted_finish = $3, 
+                                        extracted_size = $4,
+                                        product_parent_id = NULL
+                                     WHERE product_id = $5`,
+                                    [nameVal, colourVal, finishVal, sizeVal, cleanId]
+                                );
+                            } else {
+                                await db.execute(
+                                    `UPDATE inventory SET 
+                                        extracted_name = $1, 
+                                        extracted_colour = $2, 
+                                        extracted_finish = $3, 
+                                        extracted_size = $4 
+                                     WHERE product_id = $5`,
+                                    [nameVal, colourVal, finishVal, sizeVal, cleanId]
+                                );
+                            }
                             updatedCount++;
-                        } else if (sku && String(sku).trim() !== '') {
-                            await db.execute(
-                                `UPDATE inventory SET 
-                                    extracted_name = $1, 
-                                    extracted_colour = $2, 
-                                    extracted_finish = $3, 
-                                    extracted_size = $4 
-                                 WHERE sku = $5`,
-                                [nameVal, colourVal, finishVal, sizeVal, String(sku).trim()]
-                            );
+                        } else if (cleanSku !== '') {
+                            if (featuresMeaningfullyChanged) {
+                                await db.execute(
+                                    `UPDATE inventory SET 
+                                        extracted_name = $1, 
+                                        extracted_colour = $2, 
+                                        extracted_finish = $3, 
+                                        extracted_size = $4,
+                                        product_parent_id = NULL
+                                     WHERE sku = $5`,
+                                    [nameVal, colourVal, finishVal, sizeVal, cleanSku]
+                                );
+                            } else {
+                                await db.execute(
+                                    `UPDATE inventory SET 
+                                        extracted_name = $1, 
+                                        extracted_colour = $2, 
+                                        extracted_finish = $3, 
+                                        extracted_size = $4 
+                                     WHERE sku = $5`,
+                                    [nameVal, colourVal, finishVal, sizeVal, cleanSku]
+                                );
+                            }
                             updatedCount++;
                         }
                     }
@@ -681,10 +784,28 @@ export default function Inventory({ currentUser }) {
         if (!canWrite) return;
         try {
             const db = await getDb();
-            await db.execute(
-                `UPDATE inventory SET ${editModal.field} = $1 WHERE sku = $2`,
-                [editModal.val, editModal.item.sku]
+            const isFeatureField = ['extracted_name', 'extracted_colour', 'extracted_finish', 'extracted_size'].includes(editModal.field);
+            const nextVal = editModal.field === 'extracted_size'
+                ? normalizeSize(String(editModal.val || '').trim())
+                : String(editModal.val || '').trim();
+            const prevVal = String(editModal.item[editModal.field] || '').trim();
+            const featureChanged = isFeatureField && (
+                editModal.field === 'extracted_size'
+                    ? normalizeSize(prevVal).toLowerCase() !== nextVal.toLowerCase()
+                    : prevVal.toLowerCase() !== nextVal.toLowerCase()
             );
+
+            if (featureChanged) {
+                await db.execute(
+                    `UPDATE inventory SET ${editModal.field} = $1, product_parent_id = NULL WHERE sku = $2`,
+                    [nextVal, editModal.item.sku]
+                );
+            } else {
+                await db.execute(
+                    `UPDATE inventory SET ${editModal.field} = $1 WHERE sku = $2`,
+                    [nextVal, editModal.item.sku]
+                );
+            }
             setEditModal({ ...editModal, show: false });
             loadData();
         } catch (err) {
@@ -855,6 +976,7 @@ export default function Inventory({ currentUser }) {
                     <table className="data-table">
                         <thead>
                             <tr>
+                                <th style={{ width: '90px' }}>Action</th>
                                 <th style={{ cursor: 'pointer' }} onClick={() => handleSort('sales_description')}>Description {sortConfig.key === 'sales_description' ? (sortConfig.direction === 'asc' ? '↑' : '↓') : ''}</th>
                                 <th style={{ width: '100px', cursor: 'pointer' }} onClick={() => handleSort('sku')}>SKU {sortConfig.key === 'sku' ? (sortConfig.direction === 'asc' ? '↑' : '↓') : ''}</th>
                                 <th style={{ width: '250px', cursor: 'pointer' }} onClick={() => handleSort('extracted_name')}>Extracted Name {sortConfig.key === 'extracted_name' ? (sortConfig.direction === 'asc' ? '↑' : '↓') : ''}</th>
@@ -870,6 +992,27 @@ export default function Inventory({ currentUser }) {
                         <tbody>
                             {displayedData.map(item => (
                                 <tr key={item.product_id}>
+                                    <td>
+                                        <button
+                                            type="button"
+                                            onClick={() => handleAnalyzeRow(item)}
+                                            disabled={!canWrite || analyzingRowId === item.product_id}
+                                            title={!canWrite ? 'You do not have permission to analyze' : 'Analyze description and extract parameters for this record'}
+                                            style={{
+                                                padding: '4px 10px',
+                                                fontSize: '0.78rem',
+                                                fontWeight: 500,
+                                                borderRadius: '4px',
+                                                border: '1px solid #cbd5e1',
+                                                background: canWrite ? 'white' : '#f1f5f9',
+                                                color: canWrite ? '#2563eb' : '#94a3b8',
+                                                cursor: (!canWrite || analyzingRowId === item.product_id) ? 'not-allowed' : 'pointer',
+                                                opacity: (!canWrite || analyzingRowId === item.product_id) ? 0.6 : 1
+                                            }}
+                                        >
+                                            {analyzingRowId === item.product_id ? '...' : 'Analysis'}
+                                        </button>
+                                    </td>
                                     <td className="product-name" title={item.sales_description} style={{ maxWidth: '200px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                                         {item.sales_description}
                                     </td>
@@ -892,7 +1035,7 @@ export default function Inventory({ currentUser }) {
                                         {item.extracted_size && <span className="param-badge size">{item.extracted_size}</span>}
                                         {canWrite && <Edit3 size={12} className="edit-icon" />}
                                     </td>
-                                    <td className="num">{item.available}</td>
+                                    <td className="num">{Number(item.available) < 0 ? 0 : item.available}</td>
                                     <td className="num">{item.holding}</td>
                                     <td className="num">{item.so_qty}</td>
                                     <td className="num">{item.total_qty}</td>
@@ -900,7 +1043,7 @@ export default function Inventory({ currentUser }) {
                             ))}
                             {filteredData.length === 0 && (
                                 <tr>
-                                    <td colSpan="10" className="empty-state">
+                                    <td colSpan="11" className="empty-state">
                                         {loading ? 'Loading...' : 'No inventory data found.'}
                                     </td>
                                 </tr>

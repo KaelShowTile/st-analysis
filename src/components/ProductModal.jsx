@@ -24,6 +24,7 @@ function getInitialProductState() {
         collection_id: '',
         shipper_id: '',
         size: '',
+        slip_rate: '',
         m2_per_box: '',
         pcs_per_box: '',
         box_per_pallet: '',
@@ -34,11 +35,13 @@ function getInitialProductState() {
         cht_name: '',
         cht_regular_price: '',
         cht_sales_price: '',
+        cht_suffix: '',
         gto_id: '',
         gto_product_code: '',
         gto_name: '',
         gto_regular_price: '',
         gto_sales_price: '',
+        gto_suffix: '',
         st_id: '',
         st_name: '',
         st_finish: '',
@@ -95,10 +98,13 @@ export default function ProductModal({
                     id: targetId,
                     product_id: targetId,
                     suffix: product.suffix || '',
+                    slip_rate: product.slip_rate || '',
                     st_finish: product.st_finish || '',
                     st_size: product.st_size || '',
                     gto_id: product.gto_id || '',
                     gto_product_code: product.gto_product_code || '',
+                    cht_suffix: product.cht_suffix || '',
+                    gto_suffix: product.gto_suffix || '',
                     cht_shopify_id: product.cht_shopify_id || '',
                     cht_shopify_name: product.cht_shopify_name || '',
                     cht_shopify_inventory_item_id: product.cht_shopify_inventory_item_id || ''
@@ -124,20 +130,36 @@ export default function ProductModal({
             const db = await getDb();
             if (pId) {
                 const col = collections.find(c => c.collection_id.toString() === (colId || '').toString());
-                const colName = col ? col.collection_name : '';
+                const colName = (col ? col.collection_name : '').trim();
+                const sizeNorm = normalizeSize((size || '').trim()).toLowerCase();
 
-                const invs = await db.select(`
-                     SELECT sku, available, holding, so_qty, total_qty, cost, backorder, backorder_amount 
-                     FROM inventory 
-                     WHERE product_parent_id = $1
-                     OR (
-                         (backorder IS NULL OR backorder != 1) 
-                         AND lower(extracted_name) = lower($2)
-                         AND lower(extracted_colour) = lower($3)
-                         AND lower(extracted_finish) = lower($4)
-                         AND lower(extracted_size) = lower($5)
-                     )
-                 `, [pId, colName || '', color || '', finish || '', size || '']);
+                let candidates = [];
+                if (colName) {
+                    candidates = await db.select(`
+                        SELECT product_id, product_parent_id, sku, sales_description, extracted_size, available, holding, so_qty, total_qty, cost, backorder, backorder_amount 
+                        FROM inventory 
+                        WHERE product_parent_id = $1
+                        OR (
+                            lower(trim(COALESCE(extracted_name, ''))) = lower(trim($2))
+                            AND lower(trim(COALESCE(extracted_colour, ''))) = lower(trim($3))
+                            AND lower(trim(COALESCE(extracted_finish, ''))) = lower(trim($4))
+                        )
+                        ORDER BY product_id DESC
+                    `, [pId, colName, color || '', finish || '']);
+                } else {
+                    candidates = await db.select(`
+                        SELECT product_id, product_parent_id, sku, sales_description, extracted_size, available, holding, so_qty, total_qty, cost, backorder, backorder_amount 
+                        FROM inventory 
+                        WHERE product_parent_id = $1
+                        ORDER BY product_id DESC
+                    `, [pId]);
+                }
+
+                const invs = (candidates || []).filter(row => {
+                    if (row.product_parent_id != null && String(row.product_parent_id) === String(pId)) return true;
+                    if (!sizeNorm) return true;
+                    return normalizeSize(row.extracted_size || '').toLowerCase() === sizeNorm;
+                });
                 setProductInventory(invs);
             } else {
                 setProductInventory([]);
@@ -257,8 +279,9 @@ export default function ProductModal({
                         showtile_name = $11, showtile_product_code = $12, showtile_price = $13, suffix = $14,
                         cht_name = $15, cht_regular_price = $16, cht_sales_price = $17, gto_name = $18, gto_regular_price = $19, gto_sales_price = $20, st_id = $21, st_name = $22,
                         cht_shopify_id = $23, cht_shopify_name = $24, cht_shopify_inventory_item_id = $25,
-                        st_finish = $26, st_size = $27, gto_id = $28, gto_product_code = $29
-                    WHERE product_id = $30
+                        st_finish = $26, st_size = $27, gto_id = $28, gto_product_code = $29, slip_rate = $30,
+                        cht_suffix = $31, gto_suffix = $32
+                    WHERE product_id = $33
                 `, [
                     productFormData.product_name, productFormData.product_description, productFormData.collection_id, productFormData.shipper_id || null,
                     finalColor, finalFinish, productFormData.size,
@@ -269,6 +292,8 @@ export default function ProductModal({
                     productFormData.cht_shopify_id || null, productFormData.cht_shopify_name || null, productFormData.cht_shopify_inventory_item_id || null,
                     productFormData.st_finish || null, productFormData.st_size || null,
                     productFormData.gto_id || null, productFormData.gto_product_code || null,
+                    productFormData.slip_rate || null,
+                    productFormData.cht_suffix || null, productFormData.gto_suffix || null,
                     targetProductId
                 ]);
             } else {
@@ -279,8 +304,9 @@ export default function ProductModal({
                         showtile_name, showtile_product_code, showtile_price, suffix,
                         cht_name, cht_regular_price, cht_sales_price, gto_name, gto_regular_price, gto_sales_price, st_id, st_name,
                         cht_shopify_id, cht_shopify_name, cht_shopify_inventory_item_id,
-                        st_finish, st_size, gto_id, gto_product_code
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)
+                        st_finish, st_size, gto_id, gto_product_code, slip_rate,
+                        cht_suffix, gto_suffix
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
                 `, [
                     productFormData.product_name, productFormData.product_description, productFormData.collection_id, productFormData.shipper_id || null,
                     finalColor, finalFinish, productFormData.size,
@@ -290,7 +316,9 @@ export default function ProductModal({
                     productFormData.st_id, productFormData.st_name,
                     productFormData.cht_shopify_id || null, productFormData.cht_shopify_name || null, productFormData.cht_shopify_inventory_item_id || null,
                     productFormData.st_finish || null, productFormData.st_size || null,
-                    productFormData.gto_id || null, productFormData.gto_product_code || null
+                    productFormData.gto_id || null, productFormData.gto_product_code || null,
+                    productFormData.slip_rate || null,
+                    productFormData.cht_suffix || null, productFormData.gto_suffix || null
                 ]);
             }
 
@@ -431,6 +459,10 @@ export default function ProductModal({
                                         <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', color: '#475569' }}>Size</label>
                                         <input type="text" className="form-control" value={productFormData.size || ''} onChange={e => setProductFormData({ ...productFormData, size: e.target.value })} style={{ width: '100%', padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '4px' }} />
                                     </div>
+                                    <div className="form-group" style={{ margin: 0 }}>
+                                        <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', color: '#475569' }}>Slip Rate</label>
+                                        <input type="text" className="form-control" placeholder="e.g. P3, P4, P5" value={productFormData.slip_rate || ''} onChange={e => setProductFormData({ ...productFormData, slip_rate: e.target.value })} style={{ width: '100%', padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '4px' }} />
+                                    </div>
                                 </div>
                             </div>
 
@@ -444,10 +476,7 @@ export default function ProductModal({
                                     </div>
                                 </div>
                                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px' }}>
-                                    <div className="form-group" style={{ margin: 0 }}>
-                                        <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', color: '#475569' }}>Showtile Name</label>
-                                        <input type="text" className="form-control" value={productFormData.showtile_name || ''} onChange={e => setProductFormData({ ...productFormData, showtile_name: e.target.value })} style={{ width: '100%', padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '4px' }} />
-                                    </div>
+                                    {/* Showtile Name temporarily hidden */}
                                     <div className="form-group" style={{ margin: 0 }}>
                                         <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', color: '#475569' }}>Showtile Product Code</label>
                                         <input type="text" className="form-control" value={productFormData.showtile_product_code || ''} onChange={e => setProductFormData({ ...productFormData, showtile_product_code: e.target.value })} style={{ width: '100%', padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '4px' }} />
@@ -484,6 +513,7 @@ export default function ProductModal({
                                 <thead>
                                     <tr style={{ borderBottom: '2px solid #e2e8f0', textAlign: 'left' }}>
                                         <th style={{ padding: '12px 8px', color: '#64748b', fontWeight: 600, fontSize: '0.85rem' }}>SKU</th>
+                                        <th style={{ padding: '12px 8px', color: '#64748b', fontWeight: 600, fontSize: '0.85rem' }}>Description</th>
                                         <th style={{ padding: '12px 8px', color: '#64748b', fontWeight: 600, fontSize: '0.85rem' }}>Available</th>
                                         <th style={{ padding: '12px 8px', color: '#64748b', fontWeight: 600, fontSize: '0.85rem' }}>Holding</th>
                                         <th style={{ padding: '12px 8px', color: '#64748b', fontWeight: 600, fontSize: '0.85rem' }}>SO Qty</th>
@@ -492,13 +522,14 @@ export default function ProductModal({
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {productInventory.length === 0 ? (
-                                        <tr><td colSpan="6" style={{ padding: '24px', textAlign: 'center', color: '#94a3b8' }}>No inventory mapping found.</td></tr>
+                                    {productInventory.filter(inv => Number(inv.backorder) !== 1).length === 0 ? (
+                                        <tr><td colSpan="7" style={{ padding: '24px', textAlign: 'center', color: '#94a3b8' }}>No inventory mapping found.</td></tr>
                                     ) : (
-                                        productInventory.filter(inv => inv.backorder !== 1).map((inv, idx) => (
-                                            <tr key={idx} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                                        productInventory.filter(inv => Number(inv.backorder) !== 1).map((inv, idx) => (
+                                            <tr key={inv.product_id || idx} style={{ borderBottom: '1px solid #f1f5f9' }}>
                                                 <td style={{ padding: '12px 8px', fontSize: '0.9rem' }}><span className="sku-badge">{inv.sku}</span></td>
-                                                <td style={{ padding: '12px 8px', fontSize: '0.9rem' }}>{inv.available}</td>
+                                                <td style={{ padding: '12px 8px', fontSize: '0.9rem', color: '#334155', maxWidth: '280px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={inv.sales_description || ''}>{inv.sales_description || '-'}</td>
+                                                <td style={{ padding: '12px 8px', fontSize: '0.9rem' }}>{Number(inv.available) < 0 ? 0 : inv.available}</td>
                                                 <td style={{ padding: '12px 8px', fontSize: '0.9rem' }}>{inv.holding}</td>
                                                 <td style={{ padding: '12px 8px', fontSize: '0.9rem' }}>{inv.so_qty}</td>
                                                 <td style={{ padding: '12px 8px', fontSize: '0.9rem' }}>{inv.total_qty}</td>
@@ -522,11 +553,11 @@ export default function ProductModal({
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {productInventory.filter(inv => inv.backorder === 1).length === 0 ? (
+                                    {productInventory.filter(inv => Number(inv.backorder) === 1).length === 0 ? (
                                         <tr><td colSpan="3" style={{ padding: '24px', textAlign: 'center', color: '#94a3b8' }}>No backorders found.</td></tr>
                                     ) : (
-                                        productInventory.filter(inv => inv.backorder === 1).map((inv, idx) => (
-                                            <tr key={idx} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                                        productInventory.filter(inv => Number(inv.backorder) === 1).map((inv, idx) => (
+                                            <tr key={inv.product_id || idx} style={{ borderBottom: '1px solid #f1f5f9' }}>
                                                 <td style={{ padding: '12px 8px', fontSize: '0.9rem' }}><span className="sku-badge">{inv.sku}</span></td>
                                                 <td style={{ padding: '12px 8px', fontSize: '0.9rem' }}>{inv.backorder_amount || 0}</td>
                                                 <td style={{ padding: '12px 8px', fontSize: '0.9rem' }}>${Number(inv.cost || 0).toFixed(2)}</td>
@@ -611,7 +642,7 @@ export default function ProductModal({
                                     <input
                                         type="text"
                                         className="form-control"
-                                        placeholder="Search product - variant..."
+                                        placeholder="Search product - variant or SKU..."
                                         value={productFormData.cht_shopify_name || ''}
                                         onChange={e => {
                                             setProductFormData({
@@ -628,7 +659,11 @@ export default function ProductModal({
                                     />
                                     {showChtSuggestions && chtFeedItems.length > 0 && (
                                         <div style={{ position: 'absolute', top: '100%', left: 0, right: 0, background: 'white', border: '1px solid #cbd5e1', borderRadius: '4px', marginTop: '4px', zIndex: 10, maxHeight: '200px', overflowY: 'auto', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.1)' }}>
-                                            {chtFeedItems.filter(p => (p.name || '').toLowerCase().includes((productFormData.cht_shopify_name || '').toLowerCase())).map(p => (
+                                            {chtFeedItems.filter(p => {
+                                                const term = (productFormData.cht_shopify_name || '').trim().toLowerCase();
+                                                if (!term) return true;
+                                                return (p.name || '').toLowerCase().includes(term) || (p.sku || '').toLowerCase().includes(term);
+                                            }).map(p => (
                                                 <div
                                                     key={p.id}
                                                     style={{ padding: '8px 12px', cursor: 'pointer', borderBottom: '1px solid #f1f5f9', fontSize: '0.9rem' }}
@@ -650,7 +685,7 @@ export default function ProductModal({
                                         </div>
                                     )}
                                 </div>
-                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px', marginTop: '16px' }}>
+                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '20px', marginTop: '16px' }}>
                                     <div className="form-group" style={{ margin: 0 }}>
                                         <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', color: '#475569' }}>Regular Price</label>
                                         <input type="number" step="0.01" className="form-control" value={productFormData.cht_regular_price || ''} onChange={e => setProductFormData({ ...productFormData, cht_regular_price: e.target.value })} style={{ width: '100%', padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '4px' }} />
@@ -658,6 +693,10 @@ export default function ProductModal({
                                     <div className="form-group" style={{ margin: 0 }}>
                                         <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', color: '#475569' }}>Sales Price</label>
                                         <input type="number" step="0.01" className="form-control" value={productFormData.cht_sales_price || ''} onChange={e => setProductFormData({ ...productFormData, cht_sales_price: e.target.value })} style={{ width: '100%', padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '4px' }} />
+                                    </div>
+                                    <div className="form-group" style={{ margin: 0 }}>
+                                        <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', color: '#475569' }}>Suffix</label>
+                                        <input type="text" className="form-control" placeholder="e.g. box, m2, pcs" value={productFormData.cht_suffix || ''} onChange={e => setProductFormData({ ...productFormData, cht_suffix: e.target.value })} style={{ width: '100%', padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '4px' }} />
                                     </div>
                                 </div>
                             </div>
@@ -707,7 +746,7 @@ export default function ProductModal({
                                         </div>
                                     )}
                                 </div>
-                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px', marginTop: '16px' }}>
+                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '20px', marginTop: '16px' }}>
                                     <div className="form-group" style={{ margin: 0 }}>
                                         <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', color: '#475569' }}>Regular Price</label>
                                         <input type="number" step="0.01" className="form-control" value={productFormData.gto_regular_price || ''} onChange={e => setProductFormData({ ...productFormData, gto_regular_price: e.target.value })} style={{ width: '100%', padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '4px' }} />
@@ -715,6 +754,10 @@ export default function ProductModal({
                                     <div className="form-group" style={{ margin: 0 }}>
                                         <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', color: '#475569' }}>Sales Price</label>
                                         <input type="number" step="0.01" className="form-control" value={productFormData.gto_sales_price || ''} onChange={e => setProductFormData({ ...productFormData, gto_sales_price: e.target.value })} style={{ width: '100%', padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '4px' }} />
+                                    </div>
+                                    <div className="form-group" style={{ margin: 0 }}>
+                                        <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', color: '#475569' }}>Suffix</label>
+                                        <input type="text" className="form-control" placeholder="e.g. box, m2, pcs" value={productFormData.gto_suffix || ''} onChange={e => setProductFormData({ ...productFormData, gto_suffix: e.target.value })} style={{ width: '100%', padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '4px' }} />
                                     </div>
                                 </div>
                             </div>
